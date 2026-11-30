@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import z, { ZodAny, ZodType } from "zod";
 import { NetworkResource } from "./networkResource";
 
@@ -6,7 +6,7 @@ export interface NetworkJsonResourceOptions<Schema> {
     /**
      * Properly-structured URL string to fetch from
      */
-    url: string,
+    url: string | URL,
     
     /**
      * A function to calculate how long until the next request
@@ -53,7 +53,21 @@ export interface NetworkJsonResourceOptions<Schema> {
      * Authorization header string to send to the server.
      * If this isn't specified, no header is set.
      */
-    authorization?: string
+    authorization?: string,
+
+    /**
+     * Idempotent HTTP request type. Either `GET` or `QUERY`.
+     * 
+     * Defaults to GET.
+     */
+    method?: "GET" | "QUERY",
+
+    /**
+     * Optional query to send along with the request.
+     * If using GET, this will be sent as URL parameters.
+     * If using QUERY, this will be sent as a JSON body.
+     */
+    query?: Record<string, any>
 }
 
 export interface NetworkJsonResourceHook<Schema extends ZodType> {
@@ -96,13 +110,17 @@ export function useNetworkJsonResource<Schema extends ZodType = ZodAny>({
     schema,
     autoFetch,
     cachePrevious,
-    authorization
+    authorization,
+    method,
+    query
 }: NetworkJsonResourceOptions<Schema>): NetworkJsonResourceHook<Schema> {
     retryInterval ??= () => 5000;
     maxAttempts ??= 1;
     autoFetch ??= true;
     cachePrevious ??= false;
+    method ??= "GET";
     
+    const stableQuery = useMemo(() => query ?? {}, [ JSON.stringify(query) ]);
     const [ loading, setLoading ] = useState<boolean>(false);
     const [ status, setStatus ] = useState<number | undefined>();
     const [ result, setResult ] = useState<z.infer<Schema> | undefined>();
@@ -139,7 +157,16 @@ export function useNetworkJsonResource<Schema extends ZodType = ZodAny>({
             const abortController = new AbortController;
             
             abortControllers.current.add(abortController);
-            const response = await NetworkResource.get(url, { authorization, signal: abortController.signal });
+            const formattedURL = url instanceof URL ? url : new URL(url, document.location.origin);
+            const response = await NetworkResource.fetch(formattedURL, {
+                method: method,
+                encodingMethod: method === "GET"
+                    ? NetworkResource.BodyEncodingMethod.SEARCH
+                    : NetworkResource.BodyEncodingMethod.JSON,
+                authorization,
+                data: stableQuery,
+                signal: abortController.signal
+            })
             abortControllers.current.delete(abortController);
 
             successfulFetch = true;
@@ -171,7 +198,7 @@ export function useNetworkJsonResource<Schema extends ZodType = ZodAny>({
         }
 
         return true;
-    }, [ cachePrevious, url, schema, authorization ]);
+    }, [ cachePrevious, url, schema, authorization, method, stableQuery ]);
 
     useEffect(() => {
         if(!autoFetch) return;
@@ -204,7 +231,7 @@ export function useNetworkJsonResource<Schema extends ZodType = ZodAny>({
             if(timeoutId != null) clearInterval(timeoutId);
             unmounted = true;
         }
-    }, [ cachePrevious, url, schema, authorization ]);
+    }, [ cachePrevious, url, schema, authorization, method, stableQuery ]);
 
     return { result, status, loading, reload, error };
 }

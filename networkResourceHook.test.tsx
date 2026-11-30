@@ -91,6 +91,139 @@ describe("useNetworkJsonResource", () => {
         });
     });
 
+    describe("method and query", () => {
+        test("GET sends the query as search params with no body", async () => {
+            const { calls } = mockFetch(() => json({}));
+
+            renderHook(() => useNetworkJsonResource({ url: "/api/items", query: { page: 2, tag: "a" } }));
+
+            await waitFor(() => expect(calls).toHaveLength(1));
+            expect(calls[0]!.init.method).toBe("GET");
+            expect(calls[0]!.init.body).toBeUndefined();
+            expect(calls[0]!.url.searchParams.get("page")).toBe("2");
+            expect(calls[0]!.url.searchParams.get("tag")).toBe("a");
+        });
+
+        test("QUERY sends the query as a JSON body", async () => {
+            const { calls } = mockFetch(() => json({}));
+
+            renderHook(() =>
+                useNetworkJsonResource({ url: "/api/items", method: "QUERY", query: { filter: { tag: "a" }, page: 2 } })
+            );
+
+            await waitFor(() => expect(calls).toHaveLength(1));
+            expect(calls[0]!.init.method).toBe("QUERY");
+            expect(JSON.parse(calls[0]!.init.body as string)).toEqual({ filter: { tag: "a" }, page: 2 });
+            expect(headersOf(calls[0]!.init)["content-type"]).toBe("application/json");
+            expect(calls[0]!.url.href).toBe("http://localhost:3000/api/items");
+        });
+
+        test("QUERY with no query sends an empty JSON object", async () => {
+            const { calls } = mockFetch(() => json({}));
+
+            renderHook(() => useNetworkJsonResource({ url: "/api/items", method: "QUERY" }));
+
+            await waitFor(() => expect(calls).toHaveLength(1));
+            expect(calls[0]!.init.body).toBe("{}");
+        });
+
+        test("QUERY sends the authorization header and exposes the parsed result", async () => {
+            const { calls } = mockFetch(() => json({ id: 1, extra: "stripped" }));
+
+            const { result } = renderHook(() =>
+                useNetworkJsonResource({
+                    url: "/api/items",
+                    method: "QUERY",
+                    authorization: "Bearer xyz",
+                    schema: z.object({ id: z.number() })
+                })
+            );
+
+            await waitFor(() => expect(result.current.result).toEqual({ id: 1 }));
+            expect(result.current.status).toBe(200);
+            expect(headersOf(calls[0]!.init)["authorization"]).toBe("Bearer xyz");
+        });
+
+        test("reload() sends a QUERY request when autoFetch is false", async () => {
+            const { calls } = mockFetch(() => json({ ok: true }));
+
+            const { result } = renderHook(() =>
+                useNetworkJsonResource({ url: "/api/items", method: "QUERY", query: { q: "x" }, autoFetch: false })
+            );
+            expect(calls).toHaveLength(0);
+
+            expect(await reload(result)).toBe(true);
+            expect(calls).toHaveLength(1);
+            expect(calls[0]!.init.method).toBe("QUERY");
+            expect(calls[0]!.init.body).toBe('{"q":"x"}');
+            expect(result.current.result).toEqual({ ok: true });
+        });
+
+        test("re-rendering with an equal query object does not refetch", async () => {
+            const { calls } = mockFetch(() => json({}));
+
+            // The query literal is a new object on every render, as it is in typical usage.
+            const { rerender } = renderHook(() =>
+                useNetworkJsonResource({ url: "/api/items", method: "QUERY", query: { q: "a" } })
+            );
+            await waitFor(() => expect(calls).toHaveLength(1));
+
+            rerender();
+            rerender();
+            await Bun.sleep(30);
+
+            expect(calls).toHaveLength(1);
+        });
+
+        test.each([ "GET", "QUERY" ] as const)("%s: changing the query refetches with the new query", async method => {
+            const { calls } = mockFetch(() => json({}));
+            const sentQuery = (i: number) => method === "GET"
+                ? calls[i]!.url.searchParams.get("q")
+                : JSON.parse(calls[i]!.init.body as string).q;
+
+            const { rerender } = renderHook(
+                ({ q }) => useNetworkJsonResource({ url: "/api/items", method, query: { q } }),
+                { initialProps: { q: "a" } }
+            );
+            await waitFor(() => expect(calls).toHaveLength(1));
+
+            rerender({ q: "b" });
+
+            await waitFor(() => expect(calls).toHaveLength(2));
+            expect(sentQuery(1)).toBe("b");
+        });
+
+        test("changing the method refetches with the new method", async () => {
+            const { calls } = mockFetch(() => json({}));
+
+            const { rerender } = renderHook(
+                ({ method }) => useNetworkJsonResource({ url: "/api/items", method }),
+                { initialProps: { method: "GET" as "GET" | "QUERY" } }
+            );
+            await waitFor(() => expect(calls).toHaveLength(1));
+
+            rerender({ method: "QUERY" });
+
+            await waitFor(() => expect(calls).toHaveLength(2));
+            expect(calls[1]!.init.method).toBe("QUERY");
+        });
+
+        test("reload() uses the latest query and method", async () => {
+            const { calls } = mockFetch(() => json({}));
+
+            const { result, rerender } = renderHook(
+                ({ method, q }) => useNetworkJsonResource({ url: "/api/items", method, query: { q }, autoFetch: false }),
+                { initialProps: { method: "GET" as "GET" | "QUERY", q: "a" } }
+            );
+
+            rerender({ method: "QUERY", q: "b" });
+            await reload(result);
+
+            expect(calls[0]!.init.method).toBe("QUERY");
+            expect(calls[0]!.init.body).toBe('{"q":"b"}');
+        });
+    });
+
     describe("schema", () => {
         const Item = z.object({ id: z.number() });
 
