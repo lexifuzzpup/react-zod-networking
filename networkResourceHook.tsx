@@ -45,7 +45,9 @@ export interface NetworkJsonResourceOptions<Schema> {
      * Whether or not to automatically send the request when
      * the hook is called and whenever requirements change.
      * 
-     * Defaults to true.
+     * Defaults to true if the request method is
+     * [idempotent](https://developer.mozilla.org/en-US/docs/Glossary/Idempotent)
+     * (`GET`, `QUERY`).
      */
     autoFetch?: boolean,
 
@@ -56,18 +58,19 @@ export interface NetworkJsonResourceOptions<Schema> {
     authorization?: string,
 
     /**
-     * Idempotent HTTP request type. Either `GET` or `QUERY`.
+     * HTTP request type.
+     * See https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Methods
      * 
      * Defaults to GET.
      */
-    method?: "GET" | "QUERY",
+    method?: string,
 
     /**
-     * Optional query to send along with the request.
-     * If using GET, this will be sent as URL parameters.
-     * If using QUERY, this will be sent as a JSON body.
+     * Optional data to send along with the request.
+     * If using the GET method, this will be sent as URL parameters.
+     * If using other methods, this will be sent as a JSON body.
      */
-    query?: Record<string, any>
+    data?: Record<string, any>
 }
 
 export interface NetworkJsonResourceHook<Schema extends ZodType> {
@@ -96,12 +99,19 @@ export interface NetworkJsonResourceHook<Schema extends ZodType> {
 
     /**
      * Re-sends the request to update the value stored in the hook.
+     * If the body/query of the request is dependent on a temporary value,
+     * a newData object can be passed. The fetch call will use this instead
+     * of the value passed in the hook.
      */
-    reload(): Promise<boolean>
+    fetch(newData?: Record<string, any>): Promise<boolean>
 }
 
+// we don't want to automatically send requests like POST, since they
+// can produce side effects on the server
+const idempotentMethods = new Set([ "GET", "QUERY" ]);
+
 /**
- * Automatically fetches remote content using NetworkResource.get()
+ * Automatically fetches remote content using NetworkResource.fetch()
  */
 export function useNetworkJsonResource<Schema extends ZodType = ZodAny>({
     url,
@@ -112,15 +122,16 @@ export function useNetworkJsonResource<Schema extends ZodType = ZodAny>({
     cachePrevious,
     authorization,
     method,
-    query
+    data
 }: NetworkJsonResourceOptions<Schema>): NetworkJsonResourceHook<Schema> {
     retryInterval ??= () => 5000;
     maxAttempts ??= 1;
-    autoFetch ??= true;
     cachePrevious ??= false;
-    method ??= "GET";
+    method = (method ?? "GET").toUpperCase();
+    const isIdempotent = idempotentMethods.has(method);
+    autoFetch ??= isIdempotent;
     
-    const stableQuery = useMemo(() => query ?? {}, [ JSON.stringify(query) ]);
+    const stableData = useMemo(() => data ?? {}, [ JSON.stringify(data) ]);
     const [ loading, setLoading ] = useState<boolean>(false);
     const [ status, setStatus ] = useState<number | undefined>();
     const [ result, setResult ] = useState<z.infer<Schema> | undefined>();
@@ -137,11 +148,17 @@ export function useNetworkJsonResource<Schema extends ZodType = ZodAny>({
         abortControllers.current.clear();
     }, [ cachePrevious, url, schema, authorization ]);
 
-    const reload = useCallback(async () => {
-        for(const abortController of abortControllers.current) {
-            abortController.abort();
+    const reFetch = useCallback(async (newData?: Record<string, any>) => {
+        if(abortControllers.current.size > 0) {
+            if(!isIdempotent) {
+                console.warn("Non-idempotent requests cannot be fully aborted. Consider adding a blocker to prevent fetching of these requests while the hook is in a loading state.");
+            }
+
+            for(const abortController of abortControllers.current) {
+                abortController.abort();
+            }
+            abortControllers.current.clear();
         }
-        abortControllers.current.clear();
 
         setLoading(true);
 
@@ -164,7 +181,7 @@ export function useNetworkJsonResource<Schema extends ZodType = ZodAny>({
                     ? NetworkResource.BodyEncodingMethod.SEARCH
                     : NetworkResource.BodyEncodingMethod.JSON,
                 authorization,
-                data: stableQuery,
+                data: newData ?? stableData,
                 signal: abortController.signal
             })
             abortControllers.current.delete(abortController);
@@ -183,22 +200,23 @@ export function useNetworkJsonResource<Schema extends ZodType = ZodAny>({
                     setResult(response.content as z.infer<Schema>);
                 }
             }
+            setLoading(false);
         } catch(e: any) {
             if(!(e instanceof DOMException)) {
                 console.error(e);
+                
+                setLoading(false);
+                setResult(undefined);
+                setError(undefined);
             }
-
-            setResult(undefined);
-            setError(undefined);
 
             return false;
         } finally {
             if(!successfulFetch) setStatus(undefined);
-            setLoading(false);
         }
 
         return true;
-    }, [ cachePrevious, url, schema, authorization, method, stableQuery ]);
+    }, [ cachePrevious, url, schema, authorization, method, stableData ]);
 
     useEffect(() => {
         if(!autoFetch) return;
@@ -208,7 +226,7 @@ export function useNetworkJsonResource<Schema extends ZodType = ZodAny>({
 
         async function tryFetch() {
             attempts.current++;
-            const success = await reload();
+            const success = await reFetch();
 
             if(success) return;
 
@@ -231,7 +249,7 @@ export function useNetworkJsonResource<Schema extends ZodType = ZodAny>({
             if(timeoutId != null) clearInterval(timeoutId);
             unmounted = true;
         }
-    }, [ cachePrevious, url, schema, authorization, method, stableQuery ]);
+    }, [ cachePrevious, url, schema, authorization, method, stableData ]);
 
-    return { result, status, loading, reload, error };
+    return { result, status, loading, fetch: reFetch, error };
 }

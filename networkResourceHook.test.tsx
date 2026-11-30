@@ -19,9 +19,9 @@ afterEach(() => {
 });
 
 /** Calls reload() and returns its result once the request settles. */
-async function reload(hook: { current: { reload(): Promise<boolean> } }) {
+async function reload(hook: { current: { fetch(): Promise<boolean> } }) {
     let ok!: boolean;
-    await act(async () => { ok = await hook.current.reload(); });
+    await act(async () => { ok = await hook.current.fetch(); });
     return ok;
 }
 
@@ -95,7 +95,7 @@ describe("useNetworkJsonResource", () => {
         test("GET sends the query as search params with no body", async () => {
             const { calls } = mockFetch(() => json({}));
 
-            renderHook(() => useNetworkJsonResource({ url: "/api/items", query: { page: 2, tag: "a" } }));
+            renderHook(() => useNetworkJsonResource({ url: "/api/items", data: { page: 2, tag: "a" } }));
 
             await waitFor(() => expect(calls).toHaveLength(1));
             expect(calls[0]!.init.method).toBe("GET");
@@ -108,7 +108,7 @@ describe("useNetworkJsonResource", () => {
             const { calls } = mockFetch(() => json({}));
 
             renderHook(() =>
-                useNetworkJsonResource({ url: "/api/items", method: "QUERY", query: { filter: { tag: "a" }, page: 2 } })
+                useNetworkJsonResource({ url: "/api/items", method: "QUERY", data: { filter: { tag: "a" }, page: 2 } })
             );
 
             await waitFor(() => expect(calls).toHaveLength(1));
@@ -148,7 +148,7 @@ describe("useNetworkJsonResource", () => {
             const { calls } = mockFetch(() => json({ ok: true }));
 
             const { result } = renderHook(() =>
-                useNetworkJsonResource({ url: "/api/items", method: "QUERY", query: { q: "x" }, autoFetch: false })
+                useNetworkJsonResource({ url: "/api/items", method: "QUERY", data: { q: "x" }, autoFetch: false })
             );
             expect(calls).toHaveLength(0);
 
@@ -164,7 +164,7 @@ describe("useNetworkJsonResource", () => {
 
             // The query literal is a new object on every render, as it is in typical usage.
             const { rerender } = renderHook(() =>
-                useNetworkJsonResource({ url: "/api/items", method: "QUERY", query: { q: "a" } })
+                useNetworkJsonResource({ url: "/api/items", method: "QUERY", data: { q: "a" } })
             );
             await waitFor(() => expect(calls).toHaveLength(1));
 
@@ -182,7 +182,7 @@ describe("useNetworkJsonResource", () => {
                 : JSON.parse(calls[i]!.init.body as string).q;
 
             const { rerender } = renderHook(
-                ({ q }) => useNetworkJsonResource({ url: "/api/items", method, query: { q } }),
+                ({ q }) => useNetworkJsonResource({ url: "/api/items", method, data: { q } }),
                 { initialProps: { q: "a" } }
             );
             await waitFor(() => expect(calls).toHaveLength(1));
@@ -212,7 +212,7 @@ describe("useNetworkJsonResource", () => {
             const { calls } = mockFetch(() => json({}));
 
             const { result, rerender } = renderHook(
-                ({ method, q }) => useNetworkJsonResource({ url: "/api/items", method, query: { q }, autoFetch: false }),
+                ({ method, q }) => useNetworkJsonResource({ url: "/api/items", method, data: { q }, autoFetch: false }),
                 { initialProps: { method: "GET" as "GET" | "QUERY", q: "a" } }
             );
 
@@ -221,6 +221,182 @@ describe("useNetworkJsonResource", () => {
 
             expect(calls[0]!.init.method).toBe("QUERY");
             expect(calls[0]!.init.body).toBe('{"q":"b"}');
+        });
+    });
+
+    describe("non-idempotent methods", () => {
+        test.each([ "POST", "PUT", "PATCH", "DELETE" ])("%s does not send a request on mount", async method => {
+            const { calls } = mockFetch(() => json({}));
+
+            const { result } = renderHook(() => useNetworkJsonResource({ url: "/api/vote", method, data: { up: true } }));
+            await Bun.sleep(30);
+
+            expect(calls).toHaveLength(0);
+            expect(result.current.loading).toBe(false);
+        });
+
+        test("does not send a request when its data changes", async () => {
+            const { calls } = mockFetch(() => json({}));
+
+            const { rerender } = renderHook(
+                ({ up }) => useNetworkJsonResource({ url: "/api/vote", method: "POST", data: { up } }),
+                { initialProps: { up: true } }
+            );
+            rerender({ up: false });
+            await Bun.sleep(30);
+
+            expect(calls).toHaveLength(0);
+        });
+
+        test("switching from GET to POST does not send a POST", async () => {
+            const { calls } = mockFetch(() => json({}));
+
+            const { rerender } = renderHook(
+                ({ method }) => useNetworkJsonResource({ url: "/api/vote", method }),
+                { initialProps: { method: "GET" } }
+            );
+            await waitFor(() => expect(calls).toHaveLength(1));
+
+            rerender({ method: "POST" });
+            await Bun.sleep(30);
+
+            expect(calls).toHaveLength(1);
+        });
+
+        test("sends a request on mount when autoFetch is explicitly true", async () => {
+            const { calls } = mockFetch(() => json({}));
+
+            renderHook(() => useNetworkJsonResource({ url: "/api/session", method: "POST", autoFetch: true }));
+
+            await waitFor(() => expect(calls).toHaveLength(1));
+            expect(calls[0]!.init.method).toBe("POST");
+        });
+
+        test("method names are case-insensitive", async () => {
+            const { calls } = mockFetch(() => json({}));
+
+            const post = renderHook(() => useNetworkJsonResource({ url: "/api/vote", method: "post" }));
+            renderHook(() => useNetworkJsonResource({ url: "/api/items", method: "get" }));
+
+            await waitFor(() => expect(calls).toHaveLength(1));
+            expect(calls[0]!.init.method).toBe("GET");
+
+            await reload(post.result);
+            expect(calls[1]!.init.method).toBe("POST");
+        });
+
+        test("fetch() sends the data as a JSON body and exposes the result", async () => {
+            const { calls } = mockFetch(() => json({ score: 11 }, 201));
+
+            const { result } = renderHook(() =>
+                useNetworkJsonResource({
+                    url: "/api/vote",
+                    method: "POST",
+                    data: { up: true },
+                    authorization: "Bearer xyz",
+                    schema: z.object({ score: z.number() })
+                })
+            );
+
+            expect(await reload(result)).toBe(true);
+            expect(calls[0]!.init.method).toBe("POST");
+            expect(calls[0]!.init.body).toBe('{"up":true}');
+            expect(headersOf(calls[0]!.init)["content-type"]).toBe("application/json");
+            expect(headersOf(calls[0]!.init)["authorization"]).toBe("Bearer xyz");
+            expect(result.current).toMatchObject({ loading: false, status: 201, result: { score: 11 }, error: undefined });
+        });
+
+        test("loading is true while the request is in flight", async () => {
+            const { calls } = mockFetch();
+            const { result } = renderHook(() => useNetworkJsonResource({ url: "/api/vote", method: "POST" }));
+            expect(result.current.loading).toBe(false);
+
+            act(() => { result.current.fetch(); });
+            expect(result.current.loading).toBe(true);
+
+            await act(async () => { calls[0]!.respond(json({ score: 1 })); });
+            await waitFor(() => expect(result.current.loading).toBe(false));
+        });
+
+        test("fetch(newData) sends newData instead of the hook's data, for that call only", async () => {
+            const { calls } = mockFetch(() => json({}));
+            const { result } = renderHook(() =>
+                useNetworkJsonResource({ url: "/api/vote", method: "POST", data: { up: true } })
+            );
+
+            await act(async () => { await result.current.fetch({ up: false }); });
+            await reload(result);
+
+            expect(calls[0]!.init.body).toBe('{"up":false}');
+            expect(calls[1]!.init.body).toBe('{"up":true}');
+        });
+
+        test("fetch(newData) with GET sends newData as search params", async () => {
+            const { calls } = mockFetch(() => json({}));
+            const { result } = renderHook(() =>
+                useNetworkJsonResource({ url: "/api/items", data: { page: 1 }, autoFetch: false })
+            );
+
+            await act(async () => { await result.current.fetch({ page: 2 }); });
+
+            expect(calls[0]!.url.searchParams.get("page")).toBe("2");
+        });
+
+        test("an error response sets error and fetch() still resolves true", async () => {
+            mockFetch(() => json({ message: "Already voted" }, 409));
+            const { result } = renderHook(() => useNetworkJsonResource({ url: "/api/vote", method: "POST" }));
+
+            expect(await reload(result)).toBe(true);
+            expect(result.current).toMatchObject({ loading: false, status: 409, error: { message: "Already voted" } });
+        });
+
+        describe("calling fetch() again before the first request settles", () => {
+            test("the first call resolves false and the second call's result is kept", async () => {
+                const { calls } = mockFetch();
+                const { result } = renderHook(() => useNetworkJsonResource({ url: "/api/vote", method: "POST" }));
+
+                let first!: Promise<boolean>;
+                let second!: Promise<boolean>;
+                act(() => { first = result.current.fetch({ up: true }); });
+                act(() => { second = result.current.fetch({ up: false }); });
+
+                await act(async () => { calls[1]!.respond(json({ score: 9 })); });
+
+                expect(await first).toBe(false);
+                expect(await second).toBe(true);
+                expect(result.current.result).toEqual({ score: 9 });
+            });
+
+            test("loading stays true until the second request settles", async () => {
+                const { calls } = mockFetch();
+                const { result } = renderHook(() => useNetworkJsonResource({ url: "/api/vote", method: "POST" }));
+
+                act(() => { result.current.fetch({ up: true }); });
+                act(() => { result.current.fetch({ up: false }); });
+                await act(async () => { await Bun.sleep(10); });
+
+                expect(result.current.loading).toBe(true);
+
+                await act(async () => { calls[1]!.respond(json({ score: 9 })); });
+                await waitFor(() => expect(result.current.loading).toBe(false));
+            });
+
+            test("with cachePrevious, the aborted first call does not clear the previous result", async () => {
+                const { calls } = mockFetch();
+                const { result } = renderHook(() =>
+                    useNetworkJsonResource({ url: "/api/vote", method: "POST", cachePrevious: true })
+                );
+
+                act(() => { result.current.fetch(); });
+                await act(async () => { calls[0]!.respond(json({ score: 8 })); });
+                await waitFor(() => expect(result.current.result).toEqual({ score: 8 }));
+
+                act(() => { result.current.fetch(); });
+                act(() => { result.current.fetch(); });
+                await act(async () => { await Bun.sleep(10); });
+
+                expect(result.current.result).toEqual({ score: 8 });
+            });
         });
     });
 
@@ -387,11 +563,11 @@ describe("useNetworkJsonResource", () => {
             const { calls } = mockFetch();
             const { result } = renderHook(() => useNetworkJsonResource({ url: "/api/item", autoFetch: false }));
 
-            act(() => { result.current.reload(); });
+            act(() => { result.current.fetch(); });
             await act(async () => { calls[0]!.respond(json({ v: 1 })); });
             await waitFor(() => expect(result.current.result).toEqual({ v: 1 }));
 
-            act(() => { result.current.reload(); });
+            act(() => { result.current.fetch(); });
 
             expect(result.current.loading).toBe(true);
             expect(result.current.result).toBeUndefined();
@@ -404,11 +580,11 @@ describe("useNetworkJsonResource", () => {
                 useNetworkJsonResource({ url: "/api/item", autoFetch: false, cachePrevious: true })
             );
 
-            act(() => { result.current.reload(); });
+            act(() => { result.current.fetch(); });
             await act(async () => { calls[0]!.respond(json({ v: 1 })); });
             await waitFor(() => expect(result.current.result).toEqual({ v: 1 }));
 
-            act(() => { result.current.reload(); });
+            act(() => { result.current.fetch(); });
 
             expect(result.current.loading).toBe(true);
             expect(result.current.result).toEqual({ v: 1 });
@@ -439,8 +615,8 @@ describe("useNetworkJsonResource", () => {
             const { calls } = mockFetch();
             const { result } = renderHook(() => useNetworkJsonResource({ url: "/api/item", autoFetch: false }));
 
-            act(() => { result.current.reload(); });
-            act(() => { result.current.reload(); });
+            act(() => { result.current.fetch(); });
+            act(() => { result.current.fetch(); });
 
             expect(calls).toHaveLength(2);
             expect(calls[0]!.init.signal?.aborted).toBe(true);
