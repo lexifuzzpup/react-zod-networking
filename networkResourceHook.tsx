@@ -208,7 +208,7 @@ export function useNetworkJsonResource<Schema extends ZodType = ZodAny>({
                 setLoading(false);
                 setResult(undefined);
                 setError(undefined);
-            } else {
+
                 return false;
             }
         } finally {
