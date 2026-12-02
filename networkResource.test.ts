@@ -1,6 +1,38 @@
 import { describe, expect, test } from "bun:test";
 import { NetworkResource } from "./networkResource";
-import { headersOf, json, mockFetch } from "./test/fetchMock";
+import { headersOf, json, mockFetch, type RecordedCall } from "./test/fetchMock";
+
+/**
+ * Serializes a recorded request the way fetch would, then parses it back.
+ * This checks that the body really goes out as multipart/form-data.
+ */
+async function sentForm(call: RecordedCall) {
+    const request = new Request(call.url, call.init);
+    return {
+        contentType: request.headers.get("content-type"),
+        form: await request.formData()
+    };
+}
+
+/** A form with a text field, a repeated field and a file. Uses File because happy-dom ignores append()'s filename. */
+function sampleForm() {
+    const form = new FormData();
+    form.append("title", "Holiday photos");
+    form.append("tag", "beach");
+    form.append("tag", "sunset");
+    form.append("photo", new File([ "fake image bytes" ], "photo.png", { type: "image/png" }));
+    return form;
+}
+
+async function expectSampleForm(form: FormData) {
+    expect(form.get("title")).toBe("Holiday photos");
+    expect(form.getAll("tag")).toEqual([ "beach", "sunset" ]);
+
+    const photo = form.get("photo") as File;
+    expect(photo.name).toBe("photo.png");
+    expect(photo.type).toBe("image/png");
+    expect(await photo.text()).toBe("fake image bytes");
+}
 
 describe("NetworkResource.fetch", () => {
     describe("SEARCH encoding", () => {
@@ -88,6 +120,81 @@ describe("NetworkResource.fetch", () => {
             });
 
             expect(calls[0]!.init.body).toBe("{}");
+        });
+    });
+
+    describe("MULTIPART encoding", () => {
+        test("passes the FormData to fetch as the body, unchanged", async () => {
+            const { calls } = mockFetch(() => json({}));
+            const form = sampleForm();
+
+            await NetworkResource.fetch(new URL("http://api.test/upload"), {
+                method: "POST",
+                encodingMethod: NetworkResource.BodyEncodingMethod.MULTIPART,
+                data: form
+            });
+
+            expect(calls[0]!.init.method).toBe("POST");
+            expect(calls[0]!.init.body === form).toBe(true);
+            expect(calls[0]!.url.search).toBe("");
+        });
+
+        test("leaves Content-Type to fetch so it can add the multipart boundary", async () => {
+            const { calls } = mockFetch(() => json({}));
+
+            await NetworkResource.fetch(new URL("http://api.test/upload"), {
+                method: "POST",
+                encodingMethod: NetworkResource.BodyEncodingMethod.MULTIPART,
+                data: sampleForm()
+            });
+
+            expect(headersOf(calls[0]!.init)["content-type"]).toBeUndefined();
+
+            const { contentType } = await sentForm(calls[0]!);
+            expect(contentType).toMatch(/^multipart\/form-data; boundary=.+/);
+        });
+
+        test("sends text fields, repeated fields and files intact", async () => {
+            const { calls } = mockFetch(() => json({}));
+
+            await NetworkResource.fetch(new URL("http://api.test/upload"), {
+                method: "POST",
+                encodingMethod: NetworkResource.BodyEncodingMethod.MULTIPART,
+                data: sampleForm()
+            });
+
+            const { form } = await sentForm(calls[0]!);
+            await expectSampleForm(form);
+        });
+
+        test("sends the Authorization header and returns the parsed response", async () => {
+            const { calls } = mockFetch(() => json({ id: 7 }, 201));
+
+            const response = await NetworkResource.fetch(new URL("http://api.test/upload"), {
+                method: "POST",
+                encodingMethod: NetworkResource.BodyEncodingMethod.MULTIPART,
+                data: sampleForm(),
+                authorization: "Bearer abc123"
+            });
+
+            expect(headersOf(calls[0]!.init)["authorization"]).toBe("Bearer abc123");
+            expect(response).toEqual({ status: 201, content: { id: 7 }, error: undefined });
+        });
+
+        test.each([
+            [ "a plain object", { title: "x" } ],
+            [ "no data", undefined ]
+        ])("rejects with a TypeError and sends nothing when given %s", async (_, data) => {
+            const { calls } = mockFetch(() => json({}));
+
+            const promise = NetworkResource.fetch(new URL("http://api.test/upload"), {
+                method: "POST",
+                encodingMethod: NetworkResource.BodyEncodingMethod.MULTIPART,
+                data
+            });
+
+            await expect(promise).rejects.toThrow(TypeError);
+            expect(calls).toHaveLength(0);
         });
     });
 
@@ -217,6 +324,22 @@ describe("method wrappers", () => {
         expect(call!.init.method).toBe(method);
         expect(call!.init.body).toBe('{"a":1}');
         expect(headersOf(call!.init)["authorization"]).toBe("Bearer t");
+        expect(response).toEqual({ status: 200, content: { ok: true }, error: undefined });
+    });
+
+    test.each(jsonMethods)("%s() sends FormData as a multipart %s request", async (fn, method) => {
+        const { calls } = mockFetch(() => json({ ok: true }));
+
+        const response = await NetworkResource[fn]("/api/upload", { data: sampleForm(), authorization: "Bearer t" });
+
+        const [ call ] = calls;
+        expect(call!.init.method).toBe(method);
+        expect(headersOf(call!.init)["authorization"]).toBe("Bearer t");
+        expect(headersOf(call!.init)["content-type"]).toBeUndefined();
+
+        const { contentType, form } = await sentForm(call!);
+        expect(contentType).toMatch(/^multipart\/form-data; boundary=.+/);
+        await expectSampleForm(form);
         expect(response).toEqual({ status: 200, content: { ok: true }, error: undefined });
     });
 
