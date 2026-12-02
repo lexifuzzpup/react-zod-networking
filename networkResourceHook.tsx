@@ -102,6 +102,9 @@ export interface NetworkJsonResourceHook<Schema extends ZodType> {
      * If the body/query of the request is dependent on a temporary value,
      * a newData object can be passed. The fetch call will use this instead
      * of the value passed in the hook.
+     * 
+     * Returns true if an external error has not occured. True means this
+     * method followed normal logic.
      */
     fetch(newData?: Record<string, any>): Promise<boolean>
 }

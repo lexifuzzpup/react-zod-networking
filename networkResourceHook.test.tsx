@@ -402,7 +402,8 @@ describe("useNetworkJsonResource", () => {
         });
 
         describe("calling fetch() again before the first request settles", () => {
-            test("the first call resolves false and the second call's result is kept", async () => {
+            // Being aborted by a newer call is normal behavior, not an external error, so both calls resolve true.
+            test("both calls resolve true and the second call's result is kept", async () => {
                 const { calls } = mockFetch();
                 const { result } = renderHook(() => useNetworkJsonResource({ url: "/api/vote", method: "POST" }));
 
@@ -413,7 +414,8 @@ describe("useNetworkJsonResource", () => {
 
                 await act(async () => { calls[1]!.respond(json({ score: 9 })); });
 
-                expect(await first).toBe(false);
+                expect(calls[0]!.init.signal?.aborted).toBe(true);
+                expect(await first).toBe(true);
                 expect(await second).toBe(true);
                 expect(result.current.result).toEqual({ score: 9 });
             });
