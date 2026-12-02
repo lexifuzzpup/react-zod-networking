@@ -62,6 +62,57 @@ describe("useNetworkJsonResource", () => {
             expect(result.current).toMatchObject({ loading: false, result: undefined, status: undefined, error: undefined });
         });
 
+        test("fetches when autoFetch changes from false to true", async () => {
+            const { calls } = mockFetch(() => json({ id: 1 }));
+
+            const { result, rerender } = renderHook(
+                ({ autoFetch }) => useNetworkJsonResource({ url: "/api/item", autoFetch }),
+                { initialProps: { autoFetch: false } }
+            );
+            await Bun.sleep(20);
+            expect(calls).toHaveLength(0);
+
+            rerender({ autoFetch: true });
+
+            await waitFor(() => expect(result.current.result).toEqual({ id: 1 }));
+            expect(calls).toHaveLength(1);
+            expect(calls[0]!.init.method).toBe("GET");
+        });
+
+        test("sends a POST when autoFetch changes from its default to true", async () => {
+            const { calls } = mockFetch(() => json({}));
+
+            const { rerender } = renderHook(
+                ({ autoFetch }: { autoFetch?: boolean }) =>
+                    useNetworkJsonResource({ url: "/api/session", method: "POST", data: { a: 1 }, autoFetch }),
+                { initialProps: {} }
+            );
+            await Bun.sleep(20);
+            expect(calls).toHaveLength(0);
+
+            rerender({ autoFetch: true });
+
+            await waitFor(() => expect(calls).toHaveLength(1));
+            expect(calls[0]!.init.method).toBe("POST");
+            expect(calls[0]!.init.body).toBe('{"a":1}');
+        });
+
+        test("does not fetch when autoFetch changes from true to false", async () => {
+            const { calls } = mockFetch(() => json({ id: 1 }));
+
+            const { result, rerender } = renderHook(
+                ({ autoFetch }) => useNetworkJsonResource({ url: "/api/item", autoFetch }),
+                { initialProps: { autoFetch: true } }
+            );
+            await waitFor(() => expect(result.current.result).toEqual({ id: 1 }));
+
+            rerender({ autoFetch: false });
+            await Bun.sleep(20);
+
+            expect(calls).toHaveLength(1);
+            expect(result.current.result).toEqual({ id: 1 });
+        });
+
         test("refetches when the url changes", async () => {
             const { calls } = mockFetch(url => json({ path: url.pathname }));
 

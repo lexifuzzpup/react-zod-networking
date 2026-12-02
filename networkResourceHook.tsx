@@ -249,7 +249,7 @@ export function useNetworkJsonResource<Schema extends ZodType = ZodAny>({
             if(timeoutId != null) clearInterval(timeoutId);
             unmounted = true;
         }
-    }, [ cachePrevious, url, schema, authorization, method, stableData ]);
+    }, [ cachePrevious, autoFetch, url, schema, authorization, method, stableData ]);
 
     return { result, status, loading, fetch: reFetch, error };
 }
