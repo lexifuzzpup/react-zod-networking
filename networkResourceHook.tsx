@@ -70,7 +70,7 @@ export interface NetworkJsonResourceOptions<Schema> {
      * If using the GET method, this will be sent as URL parameters.
      * If using other methods, this will be sent as a JSON body.
      */
-    data?: Record<string, any>
+    data?: Record<string, any> | FormData
 }
 
 export interface NetworkJsonResourceHook<Schema extends ZodType> {
@@ -113,6 +113,31 @@ export interface NetworkJsonResourceHook<Schema extends ZodType> {
 // can produce side effects on the server
 const idempotentMethods = new Set([ "GET", "QUERY" ]);
 
+// the reference of resource data will change every time its called if written
+// inline, so we have to return a comparable object (string) derived from it,
+// to be used as a dependency in 
+function useStableResourceData(data?: object | FormData) {
+    let flatData: any = null;
+    if(data != null) {
+        if(data instanceof FormData) {
+            flatData = {};
+            for(const key of data.keys()) {
+                const value = data.get(key);
+                
+                if(value instanceof File) {
+                    flatData[key] = { size: value.size, lastModified: value.lastModified };
+                } else {
+                    flatData[key] = value;
+                }
+            }
+        } else {
+            flatData = data;
+        }
+    }
+
+    return useMemo(() => data ?? {}, [ JSON.stringify(flatData) ])
+}
+
 /**
  * Automatically fetches remote content using NetworkResource.fetch()
  */
@@ -134,7 +159,8 @@ export function useNetworkJsonResource<Schema extends ZodType = ZodAny>({
     const isIdempotent = idempotentMethods.has(method);
     autoFetch ??= isIdempotent;
     
-    const stableData = useMemo(() => data ?? {}, [ JSON.stringify(data) ]);
+    if(data instanceof FormData) console.log(Object.fromEntries(data.entries()));
+    const stableData = useStableResourceData(data);
     const [ loading, setLoading ] = useState<boolean>(false);
     const [ status, setStatus ] = useState<number | undefined>();
     const [ result, setResult ] = useState<z.infer<Schema> | undefined>();
@@ -151,7 +177,7 @@ export function useNetworkJsonResource<Schema extends ZodType = ZodAny>({
         abortControllers.current.clear();
     }, [ cachePrevious, url, schema, authorization ]);
 
-    const reFetch = useCallback(async (newData?: Record<string, any>) => {
+    const reFetch = useCallback(async (newData?: Record<string, any> | FormData) => {
         if(abortControllers.current.size > 0) {
             if(!isIdempotent) {
                 console.warn("Non-idempotent requests cannot be fully aborted. Consider adding a blocker to prevent fetching of these requests while the hook is in a loading state.");
@@ -175,6 +201,8 @@ export function useNetworkJsonResource<Schema extends ZodType = ZodAny>({
 
         try {
             const abortController = new AbortController;
+
+            newData ??= stableData;
             
             abortControllers.current.add(abortController);
             const formattedURL = url instanceof URL ? url : new URL(url, document.location.origin);
@@ -182,9 +210,12 @@ export function useNetworkJsonResource<Schema extends ZodType = ZodAny>({
                 method: method,
                 encodingMethod: method === "GET"
                     ? NetworkResource.BodyEncodingMethod.SEARCH
-                    : NetworkResource.BodyEncodingMethod.JSON,
+                    : (newData instanceof FormData
+                        ? NetworkResource.BodyEncodingMethod.MULTIPART
+                        : NetworkResource.BodyEncodingMethod.JSON
+                    ),
                 authorization,
-                data: newData ?? stableData,
+                data: newData,
                 signal: abortController.signal
             })
             abortControllers.current.delete(abortController);

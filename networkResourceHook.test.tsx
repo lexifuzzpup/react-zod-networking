@@ -3,6 +3,7 @@ import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import z from "zod";
 import { useNetworkJsonResource } from "./networkResourceHook";
 import { headersOf, json, mockFetch } from "./test/fetchMock";
+import { expectSampleForm, formWith, sampleForm, sentForm } from "./test/formData";
 
 const networkError = () => new TypeError("Failed to fetch");
 
@@ -450,6 +451,155 @@ describe("useNetworkJsonResource", () => {
 
                 expect(result.current.result).toEqual({ score: 8 });
             });
+        });
+    });
+
+    describe("FormData", () => {
+        test("fetch() sends FormData from the hook's data as multipart", async () => {
+            const { calls } = mockFetch(() => json({ id: 7 }, 201));
+            const { result } = renderHook(() =>
+                useNetworkJsonResource({ url: "/api/upload", method: "POST", data: sampleForm(), authorization: "Bearer t" })
+            );
+
+            expect(await reload(result)).toBe(true);
+
+            const [ call ] = calls;
+            expect(call!.init.method).toBe("POST");
+            expect(headersOf(call!.init)["authorization"]).toBe("Bearer t");
+            expect(headersOf(call!.init)["content-type"]).toBeUndefined();
+
+            const { contentType, form } = await sentForm(call!);
+            expect(contentType).toMatch(/^multipart\/form-data; boundary=.+/);
+            await expectSampleForm(form);
+            expect(result.current).toMatchObject({ loading: false, status: 201, result: { id: 7 } });
+        });
+
+        test("fetch(formData) sends multipart for that call only, when the hook's data is an object", async () => {
+            const { calls } = mockFetch(() => json({}));
+            const { result } = renderHook(() =>
+                useNetworkJsonResource({ url: "/api/upload", method: "POST", data: { title: "plain" } })
+            );
+
+            await act(async () => { await result.current.fetch(sampleForm()); });
+            await reload(result);
+
+            await expectSampleForm((await sentForm(calls[0]!)).form);
+            expect(calls[1]!.init.body).toBe('{"title":"plain"}');
+            expect(headersOf(calls[1]!.init)["content-type"]).toBe("application/json");
+        });
+
+        test("fetch(object) sends JSON for that call only, when the hook's data is FormData", async () => {
+            const { calls } = mockFetch(() => json({}));
+            const { result } = renderHook(() =>
+                useNetworkJsonResource({ url: "/api/upload", method: "POST", data: sampleForm() })
+            );
+
+            await act(async () => { await result.current.fetch({ title: "plain" }); });
+            await reload(result);
+
+            expect(calls[0]!.init.body).toBe('{"title":"plain"}');
+            await expectSampleForm((await sentForm(calls[1]!)).form);
+        });
+
+        test("QUERY with FormData fetches on mount as multipart", async () => {
+            const { calls } = mockFetch(() => json({ hits: 3 }));
+            // Built once, like a form holding a file from an <input>. A File built on every render would
+            // refetch here: happy-dom stringifies a File's name and lastModified, and browsers don't.
+            const form = sampleForm();
+            const { result } = renderHook(() =>
+                useNetworkJsonResource({ url: "/api/search", method: "QUERY", data: form })
+            );
+
+            await waitFor(() => expect(result.current.result).toEqual({ hits: 3 }));
+            expect(calls).toHaveLength(1);
+            expect(calls[0]!.init.method).toBe("QUERY");
+            await expectSampleForm((await sentForm(calls[0]!)).form);
+        });
+
+        test("re-rendering with an equal new FormData does not refetch", async () => {
+            const { calls } = mockFetch(() => json({}));
+
+            // A new FormData on every render, as with an inline `new FormData(...)`.
+            const { rerender } = renderHook(() =>
+                useNetworkJsonResource({ url: "/api/search", method: "QUERY", data: formWith("q", "a") })
+            );
+            await waitFor(() => expect(calls).toHaveLength(1));
+
+            rerender();
+            rerender();
+            await Bun.sleep(30);
+
+            expect(calls).toHaveLength(1);
+        });
+
+        test("changing the FormData's contents refetches with the new form", async () => {
+            const { calls } = mockFetch(() => json({}));
+
+            const { rerender } = renderHook(
+                ({ q }) => useNetworkJsonResource({ url: "/api/search", method: "QUERY", data: formWith("q", q) }),
+                { initialProps: { q: "a" } }
+            );
+            await waitFor(() => expect(calls).toHaveLength(1));
+
+            rerender({ q: "b" });
+
+            await waitFor(() => expect(calls).toHaveLength(2));
+            expect((await sentForm(calls[1]!)).form.get("q")).toBe("b");
+        });
+
+        test("fetch() sends the latest FormData after the hook's data is replaced", async () => {
+            const { calls } = mockFetch(() => json({}));
+
+            const { result, rerender } = renderHook(
+                ({ title }) => useNetworkJsonResource({ url: "/api/upload", method: "POST", data: formWith("title", title) }),
+                { initialProps: { title: "first" } }
+            );
+
+            rerender({ title: "second" });
+            await reload(result);
+
+            expect((await sentForm(calls[0]!)).form.get("title")).toBe("second");
+        });
+
+        test("fetch() sends the latest file after the user picks a different one", async () => {
+            const { calls } = mockFetch(() => json({}));
+            // Two picks of files with the same name and type. A fixed lastModified makes happy-dom
+            // stringify them identically, as browsers do (a File stringifies to "{}" there).
+            const pick = (contents: string) => {
+                const form = new FormData();
+                form.append("photo", new File([ contents ], "photo.png", { type: "image/png", lastModified: 0 }));
+                return form;
+            };
+
+            const { result, rerender } = renderHook(
+                ({ form }) => useNetworkJsonResource({ url: "/api/upload", method: "POST", data: form }),
+                { initialProps: { form: pick("first image") } }
+            );
+
+            rerender({ form: pick("second, larger image") });
+            await reload(result);
+
+            const sent = (await sentForm(calls[0]!)).form.get("photo") as File;
+            expect(await sent.text()).toBe("second, larger image");
+        });
+
+        test("fetch() sends the latest values of a repeated field", async () => {
+            const { calls } = mockFetch(() => json({}));
+            const tags = (...values: string[]) => {
+                const form = new FormData();
+                for(const value of values) form.append("tag", value);
+                return form;
+            };
+
+            const { result, rerender } = renderHook(
+                ({ form }) => useNetworkJsonResource({ url: "/api/tags", method: "POST", data: form }),
+                { initialProps: { form: tags("beach", "sunset") } }
+            );
+
+            rerender({ form: tags("lake", "sunset") });
+            await reload(result);
+
+            expect((await sentForm(calls[0]!)).form.getAll("tag")).toEqual([ "lake", "sunset" ]);
         });
     });
 
